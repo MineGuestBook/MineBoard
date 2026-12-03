@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -371,6 +372,251 @@ def cmd_purge_pages(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_worker_deployments(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalizes Cloudflare Worker deployments response across list and envelope shapes."""
+    result = payload.get("result")
+    if isinstance(result, list):
+        return [item for item in result if isinstance(item, dict)]
+    if isinstance(result, dict):
+        items = result.get("deployments") or result.get("items") or []
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict)]
+    return []
+
+
+def _extract_version_id(deployment: dict[str, Any]) -> str | None:
+    versions = deployment.get("versions")
+    if isinstance(versions, list) and versions:
+        first = versions[0]
+        if isinstance(first, dict) and first.get("version_id"):
+            return str(first["version_id"])
+    return None
+
+
+def _get_worker_deployments(account_id: str, worker_name: str, token: str) -> list[dict[str, Any]]:
+    encoded_worker = urllib.parse.quote(worker_name, safe="")
+    status, payload = cf_api_request(
+        "GET",
+        f"/accounts/{account_id}/workers/scripts/{encoded_worker}/deployments",
+        token=token,
+        allow_404=True,
+    )
+    if status == 404:
+        return []
+    return _extract_worker_deployments(payload)
+
+
+def _get_pages_production_deployments(account_id: str, project_name: str, token: str) -> list[dict[str, Any]]:
+    encoded_project = urllib.parse.quote(project_name, safe="")
+    status, payload = cf_api_request(
+        "GET",
+        f"/accounts/{account_id}/pages/projects/{encoded_project}/deployments?env=production&per_page=10",
+        token=token,
+        allow_404=True,
+    )
+    if status == 404:
+        return []
+    result = payload.get("result") or []
+    return [item for item in result if isinstance(item, dict)]
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    """Captures active Worker version and Pages production deployment prior to a deploy."""
+    token = _require_api_token()
+    worker_deployments = _get_worker_deployments(args.account_id, args.worker_name, token)
+    pages_deployments = _get_pages_production_deployments(args.account_id, args.project_name, token)
+
+    worker_version_id = _extract_version_id(worker_deployments[0]) if worker_deployments else None
+    pages_deployment_id: str | None = None
+    for dep in pages_deployments:
+        stage = dep.get("latest_stage") if isinstance(dep.get("latest_stage"), dict) else {}
+        if stage.get("status") in (None, "success") and dep.get("id"):
+            pages_deployment_id = str(dep["id"])
+            break
+
+    snapshot = {
+        "target_env": args.env,
+        "account_id": args.account_id,
+        "worker_name": args.worker_name,
+        "project_name": args.project_name,
+        "had_existing_env": bool(worker_version_id or pages_deployment_id),
+        "prev_worker_version_id": worker_version_id,
+        "prev_pages_deployment_id": pages_deployment_id,
+    }
+
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+    print(
+        f"[cf_lifecycle] Snapshot salvo em {output_path}: "
+        f"had_existing_env={snapshot['had_existing_env']}, "
+        f"worker_version={worker_version_id or 'none'}, "
+        f"pages_deployment={pages_deployment_id or 'none'}",
+        flush=True,
+    )
+    return 0
+
+
+def _http_get(url: str, *, timeout: float = 15.0) -> tuple[int, str]:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "MineBoard-CD-Healthcheck/1.0"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, body
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return exc.code, body
+
+
+def cmd_healthcheck(args: argparse.Namespace) -> int:
+    """Validates backend /health JSON and frontend availability after deploy."""
+    health_url = f"{args.app_url.rstrip('/')}/health"
+    frontend_url = f"{(args.pages_origin or args.app_url).rstrip('/')}/"
+    retries = max(1, int(args.retries))
+    delay = max(0.0, float(args.delay))
+
+    last_error = ""
+    for attempt in range(1, retries + 1):
+        try:
+            status, body = _http_get(health_url)
+            if status != 200:
+                raise RuntimeError(f"GET {health_url} retornou HTTP {status}")
+            data = json.loads(body)
+            if not isinstance(data, dict) or data.get("status") != "ok":
+                raise RuntimeError(f"GET {health_url} payload inesperado: {body[:200]}")
+
+            fe_status, fe_body = _http_get(frontend_url)
+            if fe_status != 200 or not fe_body.strip():
+                raise RuntimeError(f"GET {frontend_url} retornou HTTP {fe_status}")
+
+            print(
+                f"[cf_lifecycle] Health check OK na tentativa {attempt}/{retries} "
+                f"({health_url} -> status=ok, {frontend_url} -> HTTP 200).",
+                flush=True,
+            )
+            return 0
+        except Exception as exc:
+            last_error = str(exc)
+            print(
+                f"[cf_lifecycle] Health check tentativa {attempt}/{retries} falhou: {last_error}",
+                flush=True,
+            )
+            if attempt < retries and delay > 0:
+                time.sleep(delay)
+
+    print(f"[cf_lifecycle] Health check falhou apos {retries} tentativa(s): {last_error}", file=sys.stderr)
+    return 1
+
+
+def _rollback_pages_deployment(account_id: str, project_name: str, deployment_id: str, token: str) -> None:
+    encoded_project = urllib.parse.quote(project_name, safe="")
+    encoded_dep = urllib.parse.quote(deployment_id, safe="")
+    cf_api_request(
+        "POST",
+        f"/accounts/{account_id}/pages/projects/{encoded_project}/deployments/{encoded_dep}/rollback",
+        token=token,
+    )
+    print(
+        f"[cf_lifecycle] Cloudflare Pages '{project_name}' revertido para o deployment '{deployment_id}'.",
+        flush=True,
+    )
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    """Reverts Worker and Pages to previous healthy versions, or destroys failed initial stacks."""
+    token = _require_api_token()
+    repo_root = _resolve_repo_root()
+    backend_dir = Path(args.backend_dir).resolve() if args.backend_dir else repo_root / "backend"
+    pulumi_dir = Path(args.pulumi_dir).resolve() if args.pulumi_dir else repo_root / "pulumi-prj"
+
+    snapshot: dict[str, Any] = {}
+    if args.snapshot and Path(args.snapshot).exists():
+        snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
+
+    target_env = args.env or snapshot.get("target_env") or os.getenv("TARGET_ENV", "dev")
+    account_id = args.account_id or snapshot.get("account_id") or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+    worker_name = args.worker_name or snapshot.get("worker_name") or f"guestbook-backend-{target_env}"
+    project_name = args.project_name or snapshot.get("project_name") or f"mineboard-guestbook-{target_env}"
+    reason = args.reason or f"CD rollback ({target_env})"
+
+    had_existing_env = True if args.manual else bool(snapshot.get("had_existing_env", False))
+
+    # Caso 1: Falha durante o provisionamento inicial de um ambiente novo -> destroi recursos parciais.
+    if not had_existing_env and not args.manual:
+        print(
+            f"[cf_lifecycle] Ambiente '{target_env}' nao existia antes do deploy falho. "
+            "Executando reversao completa dos recursos parciais...",
+            flush=True,
+        )
+        if os.getenv("PULUMI_ACCESS_TOKEN"):
+            _run_subprocess(
+                [_resolve_cmd("uv"), "run", "pulumi", "destroy", "--stack", target_env, "--yes"],
+                cwd=pulumi_dir,
+            )
+            return 0
+
+        # Fallback sem Pulumi Cloud: remove Worker e purga Pages diretamente via API
+        if account_id:
+            cmd_delete_worker(argparse.Namespace(account_id=account_id, worker_name=worker_name))
+            cmd_purge_pages(argparse.Namespace(account_id=account_id, project_name=project_name))
+        return 0
+
+    # Caso 2: Ambiente ja existia (ou rollback manual) -> reverte Worker e Pages para a versao anterior.
+    errors: list[str] = []
+
+    # 2a. Rollback do Worker via Wrangler
+    prev_worker_version = snapshot.get("prev_worker_version_id")
+    if args.manual and not prev_worker_version and account_id:
+        deps = _get_worker_deployments(account_id, worker_name, token)
+        if len(deps) >= 2:
+            prev_worker_version = _extract_version_id(deps[1])
+
+    if prev_worker_version or args.manual:
+        try:
+            _ensure_node_modules(backend_dir)
+            wrangler = _wrangler_cmd(backend_dir)
+            rb_cmd = [*wrangler, "rollback"]
+            if prev_worker_version:
+                rb_cmd.append(str(prev_worker_version))
+            rb_cmd.extend(["--env", target_env, "--yes", "--message", reason])
+            _run_subprocess(rb_cmd, cwd=backend_dir)
+        except Exception as exc:
+            errors.append(f"Worker rollback falhou: {exc}")
+    else:
+        print("[cf_lifecycle] Nenhuma versao anterior do Worker encontrada para rollback.", flush=True)
+
+    # 2b. Rollback do Cloudflare Pages via API REST v4
+    prev_pages_dep = snapshot.get("prev_pages_deployment_id")
+    if args.manual and not prev_pages_dep and account_id:
+        pages_deps = [
+            d
+            for d in _get_pages_production_deployments(account_id, project_name, token)
+            if (d.get("latest_stage") or {}).get("status") in (None, "success") and d.get("id")
+        ]
+        if len(pages_deps) >= 2:
+            prev_pages_dep = str(pages_deps[1]["id"])
+
+    if prev_pages_dep and account_id:
+        try:
+            _rollback_pages_deployment(account_id, project_name, str(prev_pages_dep), token)
+        except Exception as exc:
+            errors.append(f"Pages rollback falhou: {exc}")
+    else:
+        print("[cf_lifecycle] Nenhum deployment anterior do Pages encontrado para rollback.", flush=True)
+
+    if errors:
+        for err in errors:
+            print(f"[cf_lifecycle] ERRO: {err}", file=sys.stderr)
+        return 1
+
+    print(f"[cf_lifecycle] Rollback concluido com sucesso para o ambiente '{target_env}'.", flush=True)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cloudflare lifecycle helpers for Pulumi and CD")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -410,6 +656,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_p_purge.add_argument("--account-id", required=True)
     p_p_purge.add_argument("--project-name", required=True)
     p_p_purge.set_defaults(func=cmd_purge_pages)
+
+    p_snap = sub.add_parser("snapshot", help="Capture live Worker & Pages deployment IDs before deploy")
+    p_snap.add_argument("--env", required=True)
+    p_snap.add_argument("--account-id", required=True)
+    p_snap.add_argument("--worker-name", required=True)
+    p_snap.add_argument("--project-name", required=True)
+    p_snap.add_argument("--output", required=True)
+    p_snap.set_defaults(func=cmd_snapshot)
+
+    p_hc = sub.add_parser("healthcheck", help="Validate /health and frontend availability post-deploy")
+    p_hc.add_argument("--app-url", required=True)
+    p_hc.add_argument("--pages-origin", default=None)
+    p_hc.add_argument("--retries", type=int, default=6)
+    p_hc.add_argument("--delay", type=float, default=5.0)
+    p_hc.set_defaults(func=cmd_healthcheck)
+
+    p_rb = sub.add_parser("rollback", help="Rollback Worker & Pages or destroy failed initial stack")
+    p_rb.add_argument("--env", default=None)
+    p_rb.add_argument("--account-id", default=None)
+    p_rb.add_argument("--worker-name", default=None)
+    p_rb.add_argument("--project-name", default=None)
+    p_rb.add_argument("--snapshot", default=None)
+    p_rb.add_argument("--manual", action="store_true")
+    p_rb.add_argument("--reason", default=None)
+    p_rb.add_argument("--backend-dir", default=None)
+    p_rb.add_argument("--pulumi-dir", default=None)
+    p_rb.set_defaults(func=cmd_rollback)
 
     return parser
 

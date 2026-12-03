@@ -196,6 +196,269 @@ class TestCfLifecycle(unittest.TestCase):
         self.assertIn("pages", recorded[1][0])
         self.assertIn("mineboard-guestbook-dev", recorded[1][0])
 
+    def test_snapshot_captures_existing_worker_and_pages_ids(self) -> None:
+        def fake_api(method: str, path: str, **kwargs):
+            if "/workers/scripts/" in path:
+                return 200, {
+                    "success": True,
+                    "result": {
+                        "deployments": [
+                            {"id": "dep-1", "versions": [{"version_id": "ver-abc-123", "percentage": 100}]}
+                        ]
+                    },
+                }
+            if "/pages/projects/" in path:
+                return 200, {
+                    "success": True,
+                    "result": [
+                        {"id": "pages-failed", "latest_stage": {"status": "failure"}},
+                        {"id": "pages-ok-999", "latest_stage": {"status": "success"}},
+                    ],
+                }
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_file = Path(tmpdir) / "snapshot.json"
+            with mock.patch.object(cf_lifecycle, "cf_api_request", side_effect=fake_api):
+                code = cf_lifecycle.main(
+                    [
+                        "snapshot",
+                        "--env",
+                        "dev",
+                        "--account-id",
+                        "acc123",
+                        "--worker-name",
+                        "guestbook-backend-dev",
+                        "--project-name",
+                        "mineboard-guestbook-dev",
+                        "--output",
+                        str(snap_file),
+                    ]
+                )
+            data = json.loads(snap_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(code, 0)
+        self.assertTrue(data["had_existing_env"])
+        self.assertEqual(data["prev_worker_version_id"], "ver-abc-123")
+        self.assertEqual(data["prev_pages_deployment_id"], "pages-ok-999")
+
+    def test_snapshot_detects_new_environment_when_resources_404(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_file = Path(tmpdir) / "snapshot.json"
+            with mock.patch.object(cf_lifecycle, "cf_api_request", return_value=(404, {})):
+                code = cf_lifecycle.main(
+                    [
+                        "snapshot",
+                        "--env",
+                        "dev",
+                        "--account-id",
+                        "acc123",
+                        "--worker-name",
+                        "guestbook-backend-dev",
+                        "--project-name",
+                        "mineboard-guestbook-dev",
+                        "--output",
+                        str(snap_file),
+                    ]
+                )
+            data = json.loads(snap_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(code, 0)
+        self.assertFalse(data["had_existing_env"])
+        self.assertIsNone(data["prev_worker_version_id"])
+        self.assertIsNone(data["prev_pages_deployment_id"])
+
+    def test_healthcheck_succeeds_and_fails_cleanly(self) -> None:
+        def ok_get(url: str, **kwargs):
+            if url.endswith("/health"):
+                return 200, json.dumps({"status": "ok", "service": "guestbook-api"})
+            return 200, "<!doctype html><html><body>MineBoard</body></html>"
+
+        with mock.patch.object(cf_lifecycle, "_http_get", side_effect=ok_get):
+            code = cf_lifecycle.main(
+                [
+                    "healthcheck",
+                    "--app-url",
+                    "https://dev.nicolaspitz.dev",
+                    "--pages-origin",
+                    "https://mineboard-guestbook-dev.pages.dev",
+                    "--retries",
+                    "2",
+                    "--delay",
+                    "0",
+                ]
+            )
+        self.assertEqual(code, 0)
+
+        with mock.patch.object(cf_lifecycle, "_http_get", return_value=(500, "Internal Error")):
+            fail_code = cf_lifecycle.main(
+                [
+                    "healthcheck",
+                    "--app-url",
+                    "https://dev.nicolaspitz.dev",
+                    "--retries",
+                    "2",
+                    "--delay",
+                    "0",
+                ]
+            )
+        self.assertEqual(fail_code, 1)
+
+    def test_rollback_existing_env_reverts_worker_and_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            backend_dir = root / "backend"
+            (backend_dir / "node_modules").mkdir(parents=True)
+            snap_file = root / "snapshot.json"
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "target_env": "dev",
+                        "account_id": "acc123",
+                        "worker_name": "guestbook-backend-dev",
+                        "project_name": "mineboard-guestbook-dev",
+                        "had_existing_env": True,
+                        "prev_worker_version_id": "ver-prev-1",
+                        "prev_pages_deployment_id": "pages-prev-2",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            recorded_cmds: list[list[str]] = []
+            api_calls: list[tuple[str, str]] = []
+
+            def fake_run(cmd: list[str], *, cwd: Path, env=None):
+                recorded_cmds.append(cmd)
+
+            def fake_api(method: str, path: str, **kwargs):
+                api_calls.append((method, path))
+                return 200, {"success": True}
+
+            with mock.patch.object(cf_lifecycle, "_run_subprocess", side_effect=fake_run), mock.patch.object(
+                cf_lifecycle, "cf_api_request", side_effect=fake_api
+            ):
+                code = cf_lifecycle.main(
+                    [
+                        "rollback",
+                        "--snapshot",
+                        str(snap_file),
+                        "--backend-dir",
+                        str(backend_dir),
+                    ]
+                )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(recorded_cmds), 1)
+        self.assertIn("rollback", recorded_cmds[0])
+        self.assertIn("ver-prev-1", recorded_cmds[0])
+        self.assertIn("--yes", recorded_cmds[0])
+        self.assertEqual(
+            api_calls,
+            [("POST", "/accounts/acc123/pages/projects/mineboard-guestbook-dev/deployments/pages-prev-2/rollback")],
+        )
+
+    def test_rollback_brand_new_env_runs_pulumi_destroy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            pulumi_dir = root / "pulumi-prj"
+            pulumi_dir.mkdir()
+            snap_file = root / "snapshot.json"
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "target_env": "dev",
+                        "account_id": "acc123",
+                        "worker_name": "guestbook-backend-dev",
+                        "project_name": "mineboard-guestbook-dev",
+                        "had_existing_env": False,
+                        "prev_worker_version_id": None,
+                        "prev_pages_deployment_id": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            recorded_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], *, cwd: Path, env=None):
+                recorded_cmds.append(cmd)
+
+            with mock.patch.dict(os.environ, {"PULUMI_ACCESS_TOKEN": "pul-token"}, clear=False), mock.patch.object(
+                cf_lifecycle, "_run_subprocess", side_effect=fake_run
+            ):
+                code = cf_lifecycle.main(
+                    [
+                        "rollback",
+                        "--snapshot",
+                        str(snap_file),
+                        "--pulumi-dir",
+                        str(pulumi_dir),
+                    ]
+                )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(recorded_cmds), 1)
+        self.assertIn("destroy", recorded_cmds[0])
+        self.assertIn("--yes", recorded_cmds[0])
+
+    def test_manual_rollback_picks_second_most_recent_deployments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backend_dir = Path(tmpdir) / "backend"
+            (backend_dir / "node_modules").mkdir(parents=True)
+            recorded_cmds: list[list[str]] = []
+            rollback_calls: list[tuple[str, str]] = []
+
+            def fake_run(cmd: list[str], *, cwd: Path, env=None):
+                recorded_cmds.append(cmd)
+
+            def fake_api(method: str, path: str, **kwargs):
+                if method == "GET" and "/workers/scripts/" in path:
+                    return 200, {
+                        "result": [
+                            {"versions": [{"version_id": "ver-broken"}]},
+                            {"versions": [{"version_id": "ver-stable"}]},
+                        ]
+                    }
+                if method == "GET" and "/pages/projects/" in path:
+                    return 200, {
+                        "result": [
+                            {"id": "pages-broken", "latest_stage": {"status": "success"}},
+                            {"id": "pages-stable", "latest_stage": {"status": "success"}},
+                        ]
+                    }
+                if method == "POST" and path.endswith("/rollback"):
+                    rollback_calls.append((method, path))
+                    return 200, {"success": True}
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+            with mock.patch.object(cf_lifecycle, "_run_subprocess", side_effect=fake_run), mock.patch.object(
+                cf_lifecycle, "cf_api_request", side_effect=fake_api
+            ):
+                code = cf_lifecycle.main(
+                    [
+                        "rollback",
+                        "--manual",
+                        "--env",
+                        "prod",
+                        "--account-id",
+                        "acc123",
+                        "--worker-name",
+                        "guestbook-backend-prod",
+                        "--project-name",
+                        "mineboard-guestbook-prod",
+                        "--backend-dir",
+                        str(backend_dir),
+                    ]
+                )
+
+        self.assertEqual(code, 0)
+        self.assertIn("ver-stable", recorded_cmds[0])
+        self.assertEqual(
+            rollback_calls,
+            [("POST", "/accounts/acc123/pages/projects/mineboard-guestbook-prod/deployments/pages-stable/rollback")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
