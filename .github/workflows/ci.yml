@@ -100,4 +100,8 @@ jobs:
           python-version: '3.10'
 
       - name: Compilar e verificar sintaxe do IaC Python
-        run: python3 -m py_compile pulumi-prj/__main__.py
+        run: |
+          python3 -m py_compile pulumi-prj/__main__.py pulumi-prj/scripts/cf_lifecycle.py
+
+      - name: Executar testes unitários dos hooks de ciclo de vida Cloudflare
+        run: python3 -m unittest discover -s pulumi-prj/tests -v
