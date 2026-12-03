@@ -1,4 +1,4 @@
-name: CD — Deploy & Destroy Cloudflare (Pulumi + Workers + Pages)
+name: CD — Deploy, Rollback & Destroy Cloudflare (Pulumi + Workers + Pages)
 
 on:
   push:
@@ -8,12 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Operação a executar (deploy ou destroy)"
+        description: "Operação a executar (deploy, rollback ou destroy)"
         required: true
         default: "deploy"
         type: choice
         options:
           - deploy
+          - rollback
           - destroy
       environment:
         description: "Ambiente alvo (dev ou prod)"
@@ -30,7 +31,7 @@ concurrency:
 
 jobs:
   cd:
-    name: ${{ (github.event.inputs.action || 'deploy') == 'destroy' && 'Destroy' || 'Deploy' }} Stack (${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }})
+    name: ${{ (github.event.inputs.action || 'deploy') == 'destroy' && 'Destroy' || ((github.event.inputs.action || 'deploy') == 'rollback' && 'Rollback' || 'Deploy') }} Stack (${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }})
     runs-on: ubuntu-latest
     env:
       ACTION: ${{ github.event.inputs.action || 'deploy' }}
@@ -42,6 +43,7 @@ jobs:
       PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
       ROOT_DOMAIN: ${{ vars.ROOT_DOMAIN || 'nicolaspitz.dev' }}
       SUBDOMAIN: ${{ (github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev')) == 'prod' && (vars.PROD_SUBDOMAIN || 'prod') || (vars.DEV_SUBDOMAIN || 'dev') }}
+      WORKER_NAME: guestbook-backend-${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }}
       PAGES_PROJECT_NAME: ${{ vars.PAGES_PROJECT_PREFIX || 'mineboard-guestbook' }}-${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }}
       PAGES_ORIGIN_HOST: ${{ vars.PAGES_ORIGIN_HOST }}
       EMAIL_FROM: ${{ vars.EMAIL_FROM }}
@@ -50,6 +52,7 @@ jobs:
       GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+      SNAPSHOT_FILE: /tmp/mineboard-pre-deploy-snapshot.json
     steps:
       - name: Validar credenciais obrigatórias da Cloudflare
         run: |
@@ -75,10 +78,27 @@ jobs:
         uses: pulumi/actions@v6
 
       - name: Instalar dependências do Backend e Frontend
-        if: env.ACTION == 'deploy'
+        if: env.ACTION == 'deploy' || env.ACTION == 'rollback'
         run: |
           npm --prefix backend ci
-          npm --prefix frontend ci
+          if [ "${ACTION}" = "deploy" ]; then
+            npm --prefix frontend ci
+          fi
+
+      # ========================================================================
+      # Snapshot pré-deploy: registra versões ativas de Worker e Pages antes de
+      # qualquer alteração, permitindo rollback automático determinístico se
+      # qualquer etapa ou o health check pós-deploy falhar.
+      # ========================================================================
+      - name: Capturar snapshot pré-deploy (${{ env.TARGET_ENV }})
+        if: env.ACTION == 'deploy'
+        run: |
+          python3 pulumi-prj/scripts/cf_lifecycle.py snapshot \
+            --env "${TARGET_ENV}" \
+            --account-id "${CLOUDFLARE_ACCOUNT_ID}" \
+            --worker-name "${WORKER_NAME}" \
+            --project-name "${PAGES_PROJECT_NAME}" \
+            --output "${SNAPSHOT_FILE}"
 
       # ========================================================================
       # Caminho Principal (Reversível via Pulumi + pulumi-command):
@@ -136,6 +156,59 @@ jobs:
             --project-name "${PAGES_PROJECT_NAME}" \
             --branch "${PRODUCTION_BRANCH}" \
             --root-domain "${ROOT_DOMAIN}"
+
+      # ========================================================================
+      # Verificação de Saúde Pós-Deploy (aciona rollback automático se falhar)
+      # ========================================================================
+      - name: Health check pós-deploy (${{ env.TARGET_ENV }})
+        if: env.ACTION == 'deploy'
+        run: |
+          if [ "${SUBDOMAIN}" = "@" ] || [ -z "${SUBDOMAIN}" ]; then
+            COMPUTED_APP_URL="https://${ROOT_DOMAIN}"
+          else
+            COMPUTED_APP_URL="https://${SUBDOMAIN}.${ROOT_DOMAIN}"
+          fi
+          COMPUTED_PAGES_ORIGIN="${PAGES_ORIGIN_HOST:-https://${PAGES_PROJECT_NAME}.pages.dev}"
+
+          python3 pulumi-prj/scripts/cf_lifecycle.py healthcheck \
+            --app-url "${COMPUTED_APP_URL}" \
+            --pages-origin "${COMPUTED_PAGES_ORIGIN}" \
+            --retries 6 \
+            --delay 5
+
+      # ========================================================================
+      # Rollback Automático em Caso de Falha no Deploy
+      # - Ambiente já existente: reverte Worker (wrangler rollback) e Pages (API rollback)
+      # - Ambiente novo (provisionamento inicial): executa `pulumi destroy --yes`
+      # ========================================================================
+      - name: Rollback automático após falha no deploy (${{ env.TARGET_ENV }})
+        if: failure() && env.ACTION == 'deploy'
+        run: |
+          echo "::warning::Falha detectada durante o deploy de ${TARGET_ENV}. Iniciando rollback automático..."
+          if [ -n "${PULUMI_ACCESS_TOKEN}" ]; then
+            (cd pulumi-prj && uv sync)
+          fi
+          python3 pulumi-prj/scripts/cf_lifecycle.py rollback \
+            --env "${TARGET_ENV}" \
+            --account-id "${CLOUDFLARE_ACCOUNT_ID}" \
+            --worker-name "${WORKER_NAME}" \
+            --project-name "${PAGES_PROJECT_NAME}" \
+            --snapshot "${SNAPSHOT_FILE}" \
+            --reason "Automatic CD rollback after failed run ${GITHUB_RUN_ID}"
+
+      # ========================================================================
+      # Rollback Manual via workflow_dispatch (action = rollback)
+      # ========================================================================
+      - name: Rollback manual para versão anterior (${{ env.TARGET_ENV }})
+        if: env.ACTION == 'rollback'
+        run: |
+          python3 pulumi-prj/scripts/cf_lifecycle.py rollback \
+            --manual \
+            --env "${TARGET_ENV}" \
+            --account-id "${CLOUDFLARE_ACCOUNT_ID}" \
+            --worker-name "${WORKER_NAME}" \
+            --project-name "${PAGES_PROJECT_NAME}" \
+            --reason "Manual CD rollback triggered by ${GITHUB_ACTOR} (run ${GITHUB_RUN_ID})"
 
       # ========================================================================
       # Destroy Completo e Reversível via Pulumi
