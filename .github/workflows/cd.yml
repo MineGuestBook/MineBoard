@@ -1,4 +1,4 @@
-name: CD — Deploy & Destroy Cloudflare (Pulumi + Workers + Pages)
+name: CD — Deploy, Rollback & Destroy Cloudflare (Pulumi + Workers + Pages)
 
 on:
   push:
@@ -8,12 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Operação a executar (deploy ou destroy)"
+        description: "Operação a executar (deploy, rollback ou destroy)"
         required: true
         default: "deploy"
         type: choice
         options:
           - deploy
+          - rollback
           - destroy
       environment:
         description: "Ambiente alvo (dev ou prod)"
@@ -30,7 +31,7 @@ concurrency:
 
 jobs:
   cd:
-    name: ${{ (github.event.inputs.action || 'deploy') == 'destroy' && 'Destroy' || 'Deploy' }} Stack (${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }})
+    name: ${{ (github.event.inputs.action || 'deploy') == 'destroy' && 'Destroy' || ((github.event.inputs.action || 'deploy') == 'rollback' && 'Rollback' || 'Deploy') }} Stack (${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }})
     runs-on: ubuntu-latest
     env:
       ACTION: ${{ github.event.inputs.action || 'deploy' }}
@@ -42,6 +43,7 @@ jobs:
       PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
       ROOT_DOMAIN: ${{ vars.ROOT_DOMAIN || 'nicolaspitz.dev' }}
       SUBDOMAIN: ${{ (github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev')) == 'prod' && (vars.PROD_SUBDOMAIN || 'prod') || (vars.DEV_SUBDOMAIN || 'dev') }}
+      WORKER_NAME: guestbook-backend-${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }}
       PAGES_PROJECT_NAME: ${{ vars.PAGES_PROJECT_PREFIX || 'mineboard-guestbook' }}-${{ github.event.inputs.environment || (github.ref_name == 'main' && 'prod' || 'dev') }}
       PAGES_ORIGIN_HOST: ${{ vars.PAGES_ORIGIN_HOST }}
       EMAIL_FROM: ${{ vars.EMAIL_FROM }}
@@ -50,6 +52,7 @@ jobs:
       GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       SETUP_TOKEN: ${{ secrets.SETUP_TOKEN }}
+      SNAPSHOT_FILE: /tmp/mineboard-pre-deploy-snapshot.json
     steps:
       - name: Validar credenciais obrigatórias da Cloudflare
         run: |
@@ -74,17 +77,36 @@ jobs:
         if: env.PULUMI_ACCESS_TOKEN != ''
         uses: pulumi/actions@v6
 
-      - name: Garantir bucket R2 de avatares caso Pulumi não esteja ativo (${{ env.TARGET_ENV }})
-        if: env.ACTION == 'deploy' && env.PULUMI_ACCESS_TOKEN == ''
-        working-directory: backend
+      - name: Instalar dependências do Backend e Frontend
+        if: env.ACTION == 'deploy' || env.ACTION == 'rollback'
         run: |
-          npm ci
-          BUCKET_NAME="guestbook-avatars-${TARGET_ENV}"
-          if ! npx wrangler r2 bucket list | grep -qw "${BUCKET_NAME}"; then
-            npx wrangler r2 bucket create "${BUCKET_NAME}" || true
+          npm --prefix backend ci
+          if [ "${ACTION}" = "deploy" ]; then
+            npm --prefix frontend ci
           fi
 
-      - name: Provisionar Infraestrutura Cloudflare via Pulumi (${{ env.TARGET_ENV }})
+      # ========================================================================
+      # Snapshot pré-deploy: registra versões ativas de Worker e Pages antes de
+      # qualquer alteração, permitindo rollback automático determinístico se
+      # qualquer etapa ou o health check pós-deploy falhar.
+      # ========================================================================
+      - name: Capturar snapshot pré-deploy (${{ env.TARGET_ENV }})
+        if: env.ACTION == 'deploy'
+        run: |
+          python3 pulumi-prj/scripts/cf_lifecycle.py snapshot \
+            --env "${TARGET_ENV}" \
+            --account-id "${CLOUDFLARE_ACCOUNT_ID}" \
+            --worker-name "${WORKER_NAME}" \
+            --project-name "${PAGES_PROJECT_NAME}" \
+            --output "${SNAPSHOT_FILE}"
+
+      # ========================================================================
+      # Caminho Principal (Reversível via Pulumi + pulumi-command):
+      # Um único `pulumi up` provisiona DNS, R2, Worker + Secrets, Rotas e Pages
+      # com seus artefatos; um único `pulumi destroy` reverte 100% na ordem inversa
+      # (Rotas -> Worker/Secrets -> Objetos R2 -> Bucket R2 -> Deployments Pages -> Projeto Pages -> DNS).
+      # ========================================================================
+      - name: Provisionar e Publicar Stack Completa via Pulumi (${{ env.TARGET_ENV }})
         if: env.ACTION == 'deploy' && env.PULUMI_ACCESS_TOKEN != ''
         working-directory: pulumi-prj
         run: |
@@ -95,14 +117,20 @@ jobs:
           uv run pulumi config set domain "${ROOT_DOMAIN}" --stack "${TARGET_ENV}"
           uv run pulumi config set subdomain "${SUBDOMAIN}" --stack "${TARGET_ENV}"
           uv run pulumi config set pagesProjectName "${PAGES_PROJECT_NAME}" --stack "${TARGET_ENV}"
-          # Em conta zerada, garante o bucket R2 primeiro caso o Worker ainda não exista para as rotas
-          uv run pulumi up --stack "${TARGET_ENV}" --target "urn:pulumi:${TARGET_ENV}::pulumi-prj::cloudflare:index/r2Bucket:R2Bucket::r2-avatars-${TARGET_ENV}" --yes || true
+          uv run pulumi up --stack "${TARGET_ENV}" --yes
 
-      - name: Deploy do Backend no Cloudflare Workers (${{ env.TARGET_ENV }})
-        if: env.ACTION == 'deploy'
+      # ========================================================================
+      # Caminho Fallback (sem PULUMI_ACCESS_TOKEN configurado no fork)
+      # ========================================================================
+      - name: Garantir bucket R2 e publicar Backend via Wrangler (sem Pulumi)
+        if: env.ACTION == 'deploy' && env.PULUMI_ACCESS_TOKEN == ''
         working-directory: backend
         run: |
-          npm ci
+          BUCKET_NAME="guestbook-avatars-${TARGET_ENV}"
+          if ! npx wrangler r2 bucket list | grep -qw "${BUCKET_NAME}"; then
+            npx wrangler r2 bucket create "${BUCKET_NAME}" || true
+          fi
+
           if [ "${SUBDOMAIN}" = "@" ] || [ -z "${SUBDOMAIN}" ]; then
             COMPUTED_APP_URL="https://${ROOT_DOMAIN}"
           else
@@ -110,65 +138,82 @@ jobs:
           fi
           COMPUTED_PAGES_ORIGIN="${PAGES_ORIGIN_HOST:-https://${PAGES_PROJECT_NAME}.pages.dev}"
 
-          EXTRA_ARGS=()
-          if [ -n "${EMAIL_FROM}" ]; then
-            EXTRA_ARGS+=(--var "EMAIL_FROM:${EMAIL_FROM}")
-          fi
+          python3 ../pulumi-prj/scripts/cf_lifecycle.py deploy-worker \
+            --env "${TARGET_ENV}" \
+            --root-domain "${ROOT_DOMAIN}" \
+            --app-url "${COMPUTED_APP_URL}" \
+            --pages-origin "${COMPUTED_PAGES_ORIGIN}" \
+            --email-from "${EMAIL_FROM}"
 
-          npx wrangler deploy --env "${TARGET_ENV}" \
-            --var "ROOT_DOMAIN:${ROOT_DOMAIN}" \
-            --var "APP_URL:${COMPUTED_APP_URL}" \
-            --var "PAGES_ORIGIN:${COMPUTED_PAGES_ORIGIN}" \
-            "${EXTRA_ARGS[@]}"
-
-      - name: Sincronizar Secrets do Worker (${{ env.TARGET_ENV }})
-        if: env.ACTION == 'deploy'
-        working-directory: backend
-        run: |
-          node -e '
-            const keys = ["MONGODB_URI", "RESEND_API_KEY", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SETUP_TOKEN"];
-            const out = {};
-            for (const k of keys) {
-              if (process.env[k]) out[k] = process.env[k];
-            }
-            if (Object.keys(out).length > 0) {
-              require("fs").writeFileSync(".secrets.json", JSON.stringify(out));
-              console.log("Sincronizando secrets:", Object.keys(out).join(", "));
-            }
-          '
-          if [ -f .secrets.json ]; then
-            npx wrangler secret bulk .secrets.json --env "${TARGET_ENV}"
-            rm -f .secrets.json
-          fi
-
-      - name: Aplicar DNS, Rotas do Worker e Projeto Pages via Pulumi (${{ env.TARGET_ENV }})
-        if: env.ACTION == 'deploy' && env.PULUMI_ACCESS_TOKEN != ''
-        working-directory: pulumi-prj
-        run: |
-          uv run pulumi up --stack "${TARGET_ENV}" --yes
-
-      - name: Garantir projeto Cloudflare Pages (${{ env.PAGES_PROJECT_NAME }})
+      - name: Garantir projeto Pages e publicar Frontend via Wrangler (sem Pulumi)
         if: env.ACTION == 'deploy' && env.PULUMI_ACCESS_TOKEN == ''
         working-directory: backend
         run: |
           if ! npx wrangler pages project list | grep -qw "${PAGES_PROJECT_NAME}"; then
             npx wrangler pages project create "${PAGES_PROJECT_NAME}" --production-branch "${PRODUCTION_BRANCH}"
           fi
-
-      - name: Build e Deploy do Frontend no Cloudflare Pages (${{ env.TARGET_ENV }})
-        if: env.ACTION == 'deploy'
-        working-directory: frontend
-        env:
-          VITE_ROOT_DOMAIN: ${{ env.ROOT_DOMAIN }}
-        run: |
-          npm ci
-          npm run build
-          npx --yes wrangler pages deploy dist \
+          python3 ../pulumi-prj/scripts/cf_lifecycle.py deploy-pages \
             --project-name "${PAGES_PROJECT_NAME}" \
             --branch "${PRODUCTION_BRANCH}" \
-            --commit-dirty=true
+            --root-domain "${ROOT_DOMAIN}"
 
-      - name: Destruir Infraestrutura Cloudflare via Pulumi (${{ env.TARGET_ENV }})
+      # ========================================================================
+      # Verificação de Saúde Pós-Deploy (aciona rollback automático se falhar)
+      # ========================================================================
+      - name: Health check pós-deploy (${{ env.TARGET_ENV }})
+        if: env.ACTION == 'deploy'
+        run: |
+          if [ "${SUBDOMAIN}" = "@" ] || [ -z "${SUBDOMAIN}" ]; then
+            COMPUTED_APP_URL="https://${ROOT_DOMAIN}"
+          else
+            COMPUTED_APP_URL="https://${SUBDOMAIN}.${ROOT_DOMAIN}"
+          fi
+          COMPUTED_PAGES_ORIGIN="${PAGES_ORIGIN_HOST:-https://${PAGES_PROJECT_NAME}.pages.dev}"
+
+          python3 pulumi-prj/scripts/cf_lifecycle.py healthcheck \
+            --app-url "${COMPUTED_APP_URL}" \
+            --pages-origin "${COMPUTED_PAGES_ORIGIN}" \
+            --retries 6 \
+            --delay 5
+
+      # ========================================================================
+      # Rollback Automático em Caso de Falha no Deploy
+      # - Ambiente já existente: reverte Worker (wrangler rollback) e Pages (API rollback)
+      # - Ambiente novo (provisionamento inicial): executa `pulumi destroy --yes`
+      # ========================================================================
+      - name: Rollback automático após falha no deploy (${{ env.TARGET_ENV }})
+        if: failure() && env.ACTION == 'deploy'
+        run: |
+          echo "::warning::Falha detectada durante o deploy de ${TARGET_ENV}. Iniciando rollback automático..."
+          if [ -n "${PULUMI_ACCESS_TOKEN}" ]; then
+            (cd pulumi-prj && uv sync)
+          fi
+          python3 pulumi-prj/scripts/cf_lifecycle.py rollback \
+            --env "${TARGET_ENV}" \
+            --account-id "${CLOUDFLARE_ACCOUNT_ID}" \
+            --worker-name "${WORKER_NAME}" \
+            --project-name "${PAGES_PROJECT_NAME}" \
+            --snapshot "${SNAPSHOT_FILE}" \
+            --reason "Automatic CD rollback after failed run ${GITHUB_RUN_ID}"
+
+      # ========================================================================
+      # Rollback Manual via workflow_dispatch (action = rollback)
+      # ========================================================================
+      - name: Rollback manual para versão anterior (${{ env.TARGET_ENV }})
+        if: env.ACTION == 'rollback'
+        run: |
+          python3 pulumi-prj/scripts/cf_lifecycle.py rollback \
+            --manual \
+            --env "${TARGET_ENV}" \
+            --account-id "${CLOUDFLARE_ACCOUNT_ID}" \
+            --worker-name "${WORKER_NAME}" \
+            --project-name "${PAGES_PROJECT_NAME}" \
+            --reason "Manual CD rollback triggered by ${GITHUB_ACTOR} (run ${GITHUB_RUN_ID})"
+
+      # ========================================================================
+      # Destroy Completo e Reversível via Pulumi
+      # ========================================================================
+      - name: Destruir Stack Completa via Pulumi (${{ env.TARGET_ENV }})
         if: env.ACTION == 'destroy'
         working-directory: pulumi-prj
         run: |

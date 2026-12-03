@@ -51,17 +51,37 @@ Este documento descreve como qualquer pessoa (como o professor ou avaliador) pod
 | `PAGES_PROJECT_PREFIX` | `mineboard-prof` | `mineboard-guestbook` | Prefixo único do projeto Cloudflare Pages (deve ser globalmente único na Cloudflare) |
 | `EMAIL_FROM` | `MineBoard <noreply@meudominio.dev>` | `MineBoard <noreply@nicolaspitz.dev>` | Remetente usado pelo Resend (o domínio precisa estar verificado no Resend) |
 
-5. **Disparar o Deploy ou Destroy:**
+5. **Disparar Deploy, Rollback ou Destroy:**
    - **Automático:** Qualquer `push` na branch `dev` publica o ambiente `dev`, e qualquer `push` na `main` publica `prod`.
-   - **Manual (Deploy ou Destroy):** Vá na aba **Actions → CD — Deploy & Destroy Cloudflare**, clique em **Run workflow**, escolha:
-     - `action`: `deploy` (subir tudo) ou `destroy` (derrubar a infraestrutura via Pulumi)
+   - **Manual:** Vá na aba **Actions → CD — Deploy, Rollback & Destroy Cloudflare**, clique em **Run workflow**, e escolha:
+     - `action`:
+       - `deploy`: captura snapshot pré-deploy, sobe infraestrutura + Worker + Pages via Pulumi (`pulumi-command`) e executa *health check* (`GET /health` + frontend).
+       - `rollback`: reverte manualmente o Worker (`wrangler rollback`) e o Cloudflare Pages (`POST .../rollback`) para a versão estável imediatamente anterior.
+       - `destroy`: derruba 100% da stack na ordem reversa via `pulumi destroy`.
      - `environment`: `dev` ou `prod`
 
 ---
 
-## 3. Implantação Manual via Terminal (Local)
+## 3. Reversibilidade Total e Rollback Automático
 
-Caso prefira subir diretamente da sua máquina:
+Todo o ciclo de vida da aplicação é rastreado e reversível:
+
+- **Reversibilidade no Pulumi (`pulumi-command`):** além de DNS, Wildcard DNS, Rotas, Bucket R2 e Projeto Pages, o [`pulumi-prj/__main__.py`](../pulumi-prj/__main__.py) também gerencia via `command.local.Command` e [`pulumi-prj/scripts/cf_lifecycle.py`](../pulumi-prj/scripts/cf_lifecycle.py):
+  - **Deploy e remoção do Worker:** no `pulumi destroy`, as `WorkersRoute` são removidas antes do Worker script + secrets (`DELETE /workers/scripts/<name>?force=true`).
+  - **Limpeza do Bucket R2:** um hook dependente do `R2Bucket` esvazia todos os objetos do bucket via API REST da Cloudflare antes da exclusão do bucket, evitando o erro `HTTP 409 / Code 10008 (Bucket is not empty)`.
+  - **Build/Deploy e purga do Pages:** no `pulumi destroy`, deployments históricos são purgados via API antes da exclusão do `PagesProject`, evitando bloqueios por excesso de deployments.
+- **Rollback automático em falhas de CD (`if: failure()`):**
+  - Antes de iniciar o deploy, o pipeline salva um snapshot com o `version_id` ativo do Worker e o `deployment_id` ativo de produção do Pages.
+  - Após o `pulumi up`, o pipeline executa um *health check* em `GET /health` e na página inicial do frontend.
+  - Se qualquer etapa ou o *health check* falhar:
+    - **Ambiente já existente:** o workflow reverte automaticamente o Worker (`wrangler rollback <version_id> --yes`) e o Pages (`POST .../deployments/<id>/rollback`) para o snapshot anterior.
+    - **Ambiente novo (provisionamento inicial falho):** o workflow executa `pulumi destroy --yes` para não deixar recursos parciais órfãos na conta Cloudflare.
+
+---
+
+## 4. Implantação Manual via Terminal (Local)
+
+Caso prefira subir diretamente da sua máquina (um único `pulumi up` provisiona infra + backend + frontend, e um único `pulumi destroy` reverte tudo):
 
 ```bash
 # 1. Exporte suas credenciais
@@ -71,31 +91,17 @@ export CLOUDFLARE_ZONE_ID="seu_zone_id"
 export ROOT_DOMAIN="meudominio.dev"
 export SUBDOMAIN="dev"
 export PAGES_PROJECT_NAME="mineboard-meu-projeto-dev"
+export MONGODB_URI="mongodb+srv://usuario:senha@cluster..."
 
-# 2. Provisionar DNS, Wildcard DNS, WorkersRoute, R2 e Pages com Pulumi
+# 2. Provisionar infra + publicar Worker (com secrets) + buildar e publicar Pages via Pulumi
 cd pulumi-prj
 uv sync
 uv run pulumi login
 uv run pulumi stack select --create dev
 uv run pulumi up --stack dev --yes
-
-# 3. Publicar o Backend (Cloudflare Worker) e configurar o MongoDB
-cd ../backend
-npm ci
-npx wrangler deploy --env dev \
-  --var "ROOT_DOMAIN:${ROOT_DOMAIN}" \
-  --var "APP_URL:https://${SUBDOMAIN}.${ROOT_DOMAIN}" \
-  --var "PAGES_ORIGIN:https://${PAGES_PROJECT_NAME}.pages.dev"
-npx wrangler secret put MONGODB_URI --env dev
-
-# 4. Compilar e publicar o Frontend no Cloudflare Pages
-cd ../frontend
-npm ci
-VITE_ROOT_DOMAIN="${ROOT_DOMAIN}" npm run build
-npx --yes wrangler pages deploy dist --project-name "${PAGES_PROJECT_NAME}" --branch dev
 ```
 
-Para destruir a infraestrutura provisionada depois dos testes:
+Para destruir 100% da infraestrutura e dos artefatos provisionados depois dos testes (incluindo Worker, secrets, objetos no R2 e deployments do Pages):
 
 ```bash
 cd pulumi-prj && uv run pulumi destroy --stack dev --yes
